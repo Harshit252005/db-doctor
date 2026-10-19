@@ -9,8 +9,8 @@ def load_data():
 
     # 2. Split the text into smaller chunks
     text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=300,
-        chunk_overlap=50
+        chunk_size=1000,
+        chunk_overlap=200
     )
     chunks = text_splitter.split_text(text)
 
