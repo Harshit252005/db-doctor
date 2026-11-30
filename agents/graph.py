@@ -18,30 +18,26 @@ load_dotenv()
 
 
 def _build_llm():
-    """Builds primary Gemini LLM with automatic fallback models for 503/rate-limit resilience."""
+    """Builds fast primary Gemini LLM with immediate zero-retry fallback for 503 resilience."""
     api_key = os.getenv("GOOGLE_API_KEY")
-    primary_name = os.getenv("GEMINI_MODEL", "gemini-3.7-flash")
+    primary_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     fallback_names = [
-        m for m in ["gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash"]
+        m for m in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.7-flash"]
         if m != primary_name
     ]
 
-    primary = ChatGoogleGenerativeAI(
-        model=primary_name,
-        temperature=0,
-        max_retries=1,
-        google_api_key=api_key,
-    )
-    fallbacks = [
-        ChatGoogleGenerativeAI(
-            model=name,
-            temperature=0,
-            max_retries=1,
-            google_api_key=api_key,
-        )
-        for name in fallback_names
-    ]
-    return primary.with_fallbacks(fallbacks)
+    def _make(name: str):
+        kwargs = {
+            "model": name,
+            "max_retries": 0,
+            "timeout": 15,
+            "google_api_key": api_key,
+        }
+        if "3.5-flash-lite" not in name:
+            kwargs["temperature"] = 0
+        return ChatGoogleGenerativeAI(**kwargs)
+
+    return _make(primary_name).with_fallbacks([_make(n) for n in fallback_names])
 
 
 llm = _build_llm()
