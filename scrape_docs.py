@@ -1,46 +1,63 @@
-import os
+import time
 import requests
 from bs4 import BeautifulSoup
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
-from agents.rag import add_documents_to_db
+from agents.rag import add_documents_to_db, vector_store
+
+DOC_URLS = [
+    "https://www.postgresql.org/docs/current/using-explain.html",
+    "https://www.postgresql.org/docs/current/indexes-types.html",
+    "https://www.postgresql.org/docs/current/indexes-multicolumn.html",
+    "https://www.postgresql.org/docs/current/indexes-partial.html",
+    "https://www.postgresql.org/docs/current/indexes-index-only-scans.html",
+]
 
 def scrape_postgres_docs():
-    # Official PostgreSQL Performance Tips documentation page
-    url = "https://www.postgresql.org/docs/current/performance-tips.html"
-    
-    print(f"Fetching documentation from {url}...")
-    response = requests.get(url)
-    
-    if response.status_code != 200:
-        print(f"Failed to fetch page. Status code: {response.status_code}")
+    splitter = RecursiveCharacterTextSplitter(chunk_size=800, chunk_overlap=100)
+    all_docs = []
+
+    for url in DOC_URLS:
+        print(f"Fetching {url}...")
+        resp = requests.get(url, timeout=15)
+        if resp.status_code != 200:
+            print(f"  Skipped (HTTP {resp.status_code})")
+            continue
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        main = soup.find("div", id="docContent") or soup.find("div", class_="sect1") or soup.body
+        text = main.get_text(separator="\n", strip=True)
+        chunks = splitter.split_text(text)
+
+        for chunk in chunks:
+            all_docs.append(Document(page_content=chunk, metadata={"source": url}))
+        print(f"  -> {len(chunks)} chunks")
+
+    existing = vector_store._collection.count()
+    print(f"\nExisting chunks in ChromaDB: {existing} / {len(all_docs)}")
+    remaining = all_docs[existing:]
+
+    if not remaining:
+        print("All chunks are already embedded!")
         return
 
-    # Parse HTML content with BeautifulSoup
-    soup = BeautifulSoup(response.text, 'html.parser')
-    
-    # Target the main content area of the PostgreSQL documentation page
-    content_div = soup.find('div', class_='sect1') or soup.find('div', class_='document')
-    
-    if content_div:
-        text = content_div.get_text(separator="\n", strip=True)
-    else:
-        # Fallback to body text if specific class isn't found
-        text = soup.get_text(separator="\n", strip=True)
+    batch_size = 20
+    i = 0
+    while i < len(remaining):
+        batch = remaining[i : i + batch_size]
+        try:
+            add_documents_to_db(batch)
+            i += len(batch)
+            print(f"  Embedded {existing + i}/{len(all_docs)}")
+            time.sleep(2)
+        except Exception as e:
+            if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
+                print("  Hit Gemini free-tier rate limit (100 req/min). Waiting 65s...")
+                time.sleep(65)
+            else:
+                raise
 
-    # Chunk the scraped text
-    text_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=50
-    )
-    chunks = text_splitter.split_text(text)
-
-    # Convert chunks to Document objects
-    docs = [Document(page_content=chunk) for chunk in chunks]
-
-    print(f"Extracted {len(docs)} chunks. Adding to ChromaDB...")
-    result = add_documents_to_db(docs)
-    print(result)
+    print(f"Done! Total chunks in ChromaDB: {vector_store._collection.count()}")
 
 if __name__ == "__main__":
     scrape_postgres_docs()

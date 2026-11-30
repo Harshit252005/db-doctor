@@ -1,38 +1,46 @@
-# 🩺 DB-Doctor: Autonomous PostgreSQL Diagnostics & Optimization Agent
+# DB-Doctor — Autonomous PostgreSQL Diagnostics Agent
 
-[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
-[![LangGraph](https://img.shields.io/badge/LangGraph-StateGraph-orange)](https://langchain-ai.github.io/langgraph/)
-[![Google Gemini](https://img.shields.io/badge/Gemini-3.8--flash-4285F4?logo=google&logoColor=white)](https://ai.google.dev/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
-[![ChromaDB](https://img.shields.io/badge/ChromaDB-Vector_Store-red)](https://www.trychroma.com/)
+DB-Doctor is a production-oriented PostgreSQL query diagnostic agent built with **LangGraph**, **Model Context Protocol (FastMCP)**, **ChromaDB RAG**, **FastAPI (SSE)**, and **Google Gemini**. It executes live `EXPLAIN (ANALYZE, BUFFERS)` plans against PostgreSQL, inspects table schemas and existing indexes to prevent duplicate recommendations, grounds its advice in official PostgreSQL documentation, and enforces two-layer read-only database guardrails.
 
-**DB-Doctor** is an autonomous database optimization and diagnostics agent designed to bridge the gap between raw database metrics and actionable database administration. 
+## Architecture
 
-Built with **LangGraph**, **Model Context Protocol (MCP)**, **FastAPI**, and **Google Gemini**, DB-Doctor takes complex SQL queries, inspects live PostgreSQL query execution plans (`EXPLAIN ANALYZE`), retrieves official PostgreSQL tuning documentation via RAG, and produces deterministic, production-grade index recommendations and query rewrites.
+1. **Diagnostics Node (5 FastMCP Tools):** Runs `run_explain_plan`, `inspect_schema`, `list_table_indexes`, `get_table_stats`, and `list_tables` against a live Neon PostgreSQL instance.
+2. **Security Router:** Immediately halts execution if Layer 1 SQL validation or Layer 2 database locks block the query.
+3. **Agentic RAG Node (ChromaDB):** Queries **139 indexed chunks** scraped from official PostgreSQL documentation (`using-explain`, `indexes-types`, `indexes-multicolumn`, `indexes-partial`, `indexes-index-only-scans`) using both the SQL query and live execution plan signals.
+4. **Cyclic Optimizer Node (Multi-Model Gemini Fallback):** Synthesizes actionable `CREATE INDEX` recommendations with automatic model fallback (`gemini-3.7-flash` -> `gemini-3.5-flash` -> `gemini-3.5-flash-lite` -> `gemini-3.8-flash`) and a self-validation retry edge.
+5. **Async FastAPI + SSE Backend (`app.py`):** Exposes `/diagnose`, `/api/v1/agent/invoke`, and `/api/v1/agent/stream` to stream real-time LangGraph node transitions over Server-Sent Events.
 
----
+## Security Guardrails (12/12 Verified)
 
-## 📌 Architecture Overview
+* **Layer 1 (SQL Validation):** Strips inline/block SQL comments, rejects stacked multi-statement queries (`;`), enforces word-boundary DDL/DML blocking (preventing false positives on columns like `created_at`), and restricts execution to `SELECT` / `WITH` statements.
+* **Layer 2 (Database Engine Lock):** Enforces `conn.set_session(readonly=True, autocommit=False)`, a `5000ms` local statement timeout, and guaranteed `rollback()` in `finally` blocks.
+* **Verification (`python tests/test_guardrails.py`):** 12/12 adversarial write, DDL, CTE-delete, and comment-obfuscated injection cases blocked; 2/2 valid read-only queries allowed; PostgreSQL engine-level `ReadOnlySqlTransaction` verified directly.
 
-DB-Doctor models the database diagnostics workflow as a **Directed Acyclic Graph (DAG)** with deterministic state transitions and an automated security circuit-breaker:
+## Verified Benchmarks (120,000 Rows — Neon PostgreSQL)
 
-```mermaid
-graph TD
-    START([User SQL Query]) --> Node1[Node 1: MCP Database Diagnostics]
-    
-    Node1 --> Router{Security Router: check_security_router}
-    
-    Router -- "Destructive Query (Blocked)" --> END([Fast Return: Security Alert])
-    Router -- "Safe Read-Only Query" --> Node2[Node 2: Document Retrieval via ChromaDB]
-    
-    Node2 --> Node3[Node 3: Optimization Reasoning Engine with Gemini]
-    Node3 --> END([Optimized SQL & Index Recommendations])
+Measured via `python benchmark.py` across **20,000 `users`** and **100,000 `orders`** rows (1 warmup pass + 3 warm `EXPLAIN (ANALYZE, BUFFERS)` averages per query):
 
-    classDef danger fill:#ff4d4f,stroke:#333,stroke-width:2px,color:#fff;
-    classDef safe fill:#52c41a,stroke:#333,stroke-width:2px,color:#fff;
-    classDef ai fill:#1890ff,stroke:#333,stroke-width:2px,color:#fff;
+| Query | Before (ms) | Before Scan | After (ms) | After Scan | Reduction |
+| :--- | ---: | :--- | ---: | :--- | ---: |
+| Q1: Point lookup (`users.email`) | 0.861 | Seq Scan | 0.043 | Index Scan | 95.0% |
+| Q2: Composite equality+range (`orders`) | 7.851 | Seq Scan | 1.093 | Bitmap Heap Scan | 86.1% |
+| Q3: Foreign-key filter (`orders.user_id`) | 3.466 | Seq Scan | 0.055 | Bitmap Heap Scan | 98.4% |
+| Q4: Join `orders` + `users` by email | 12.995 | Seq Scan | 0.062 | Index Scan | 99.5% |
+| Q5: Filtered Top-N sort (`orders`) | 8.667 | Seq Scan | 0.079 | Index Scan | 99.1% |
+| Q6: Filtered count (`users` country+active) | 0.951 | Seq Scan | 0.132 | Index Only Scan | 86.1% |
 
-    class Router danger;
-    class Node1,Node2 safe;
-    class Node3 ai;
+* **Median execution time reduction:** **96.7%**
+* **Mean execution time reduction:** **94.0%**
+
+## Reproducing Locally
+
+~~~bash
+pip install -r requirements.txt
+# Configure GOOGLE_API_KEY and DATABASE_URL in .env
+
+python seed_db.py                  # Seed 120,000 rows into PostgreSQL
+python scrape_docs.py              # Index 139 official PostgreSQL doc chunks into ChromaDB
+python tests/test_guardrails.py    # Run 12 adversarial + 2 regression + Layer 2 DB lock tests
+python benchmark.py                # Reproduce before/after EXPLAIN (ANALYZE, BUFFERS) benchmarks
+uvicorn app:app --reload           # Start FastAPI server with SSE streaming
+~~~

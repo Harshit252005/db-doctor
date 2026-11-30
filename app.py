@@ -1,78 +1,85 @@
-import streamlit as st
-import requests
+import json
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+from langchain_core.messages import HumanMessage
 
-# Page Configuration
-st.set_page_config(
-    page_title="DB-Doctor AI",
-    page_icon="🩺",
-    layout="centered"
+from agents.graph import db_doctor_graph
+
+app = FastAPI(title="DB-Doctor API", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-st.title("🩺 DB-Doctor: PostgreSQL Optimization Agent")
-st.markdown("Enter a SQL query below to run diagnostics, check execution plans, and receive AI-powered index recommendations using RAG.")
 
-# Text input for the SQL query
-sql_query = st.text_area(
-    "SQL Query:",
-    value="SELECT * FROM users WHERE status = 'active' ORDER BY created_at DESC;",
-    height=100
-)
+class QueryRequest(BaseModel):
+    query: str
 
-# Base Render API URL
-API_BASE_URL = "https://db-doctor-api.onrender.com"
 
-if st.button("Diagnose Query", type="primary"):
-    if not sql_query.strip():
-        st.warning("Please enter a SQL query first.")
-    else:
-        with st.spinner("Analyzing execution plan and querying RAG database..."):
-            try:
-                # Target the /diagnose route
-                target_url = f"{API_BASE_URL}/diagnose"
-                response = requests.post(
-                    target_url, 
-                    json={"query": sql_query},
-                    timeout=90
-                )
-                
-                # Fallback check in case the endpoint was mapped to /api/v1/agent/invoke or /
-                if response.status_code == 404:
-                    fallback_url = f"{API_BASE_URL}/api/v1/agent/invoke"
-                    response = requests.post(
-                        fallback_url,
-                        json={"query": sql_query},
-                        timeout=90
-                    )
-                
-                if response.status_code == 200:
-                    data = response.json()
-                    
-                    st.success("Diagnostics Complete!")
-                    
-                    # Check if blocked by security
-                    if data.get("error_blocked"):
-                        st.error(f"Security Alert: {data.get('execution_plan')}")
-                    else:
-                        col1, col2 = st.columns(2)
-                        with col1:
-                            st.subheader("📊 Execution Plan")
-                            st.code(data.get("execution_plan", "No plan returned"), language="text")
-                        
-                        with col2:
-                            st.subheader("💡 DB-Doctor Recommendation")
-                            # Handle string or dict/list responses gracefully
-                            rec_text = data.get("response") or data.get("recommendation")
-                            if isinstance(rec_text, list):
-                                for item in rec_text:
-                                    st.markdown(item.get("text", str(item)) if isinstance(item, dict) else str(item))
-                            elif rec_text:
-                                st.markdown(str(rec_text))
-                            else:
-                                st.write("No specific recommendation generated.")
-                else:
-                    st.error(f"Server Error ({response.status_code}): {response.text}")
-                    
-            except requests.exceptions.ConnectionError:
-                st.error("Could not connect to the FastAPI backend. Make sure your Render instance is active!")
-            except requests.exceptions.Timeout:
-                st.error("Request timed out. If Render's free tier was asleep, it may take 50 seconds to warm up—please retry.")
+def _build_initial_state(query: str) -> dict:
+    return {
+        "messages": [HumanMessage(content=query)],
+        "query_plan": "",
+        "schema_info": "",
+        "error_state": False,
+        "context": "",
+        "sources": [],
+        "attempts": 0,
+    }
+
+
+@app.get("/")
+@app.head("/")
+@app.get("/health")
+def health_check():
+    return {"status": "ok", "message": "DB-Doctor API is active"}
+
+
+@app.post("/diagnose")
+@app.post("/api/v1/agent/invoke")
+async def run_diagnostics(request: QueryRequest):
+    try:
+        final_state = await db_doctor_graph.ainvoke(_build_initial_state(request.query))
+        ai_response = final_state["messages"][-1].content
+        return {
+            "input_query": request.query,
+            "execution_plan": final_state.get("query_plan", ""),
+            "schema_info": final_state.get("schema_info", ""),
+            "error_blocked": final_state.get("error_state", False),
+            "sources": final_state.get("sources", []),
+            "recommendation": ai_response,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/v1/agent/stream")
+async def stream_diagnostics(request: QueryRequest):
+    """Streams real-time LangGraph node transitions over Server-Sent Events (SSE)."""
+    async def event_generator():
+        try:
+            async for event in db_doctor_graph.astream(
+                _build_initial_state(request.query), stream_mode="updates"
+            ):
+                for node_name, node_output in event.items():
+                    payload = {"node": node_name}
+                    if "query_plan" in node_output:
+                        payload["query_plan"] = node_output["query_plan"]
+                    if "error_state" in node_output:
+                        payload["error_blocked"] = node_output["error_state"]
+                    if "sources" in node_output:
+                        payload["sources"] = node_output["sources"]
+                    if "messages" in node_output and node_output["messages"]:
+                        payload["recommendation"] = node_output["messages"][-1].content
+                    yield f"data: {json.dumps(payload)}\n\n"
+            yield "data: {\"node\": \"complete\"}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'node': 'error', 'detail': str(e)})}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
