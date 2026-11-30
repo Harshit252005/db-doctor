@@ -42,5 +42,5 @@ python seed_db.py                  # Seed 120,000 rows into PostgreSQL
 python scrape_docs.py              # Index 139 official PostgreSQL doc chunks into ChromaDB
 python tests/test_guardrails.py    # Run 12 adversarial + 2 regression + Layer 2 DB lock tests
 python benchmark.py                # Reproduce before/after EXPLAIN (ANALYZE, BUFFERS) benchmarks
-uvicorn app:app --reload           # Start FastAPI server with SSE streaming
+uvicorn main:app --reload           # Start FastAPI server with SSE streaming
 ~~~

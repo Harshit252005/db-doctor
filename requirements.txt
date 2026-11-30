@@ -67,3 +67,4 @@ psycopg2-binary
 langchain-chroma
 beautifulsoup4
 
+streamlit
